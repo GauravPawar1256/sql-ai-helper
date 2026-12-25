@@ -1,56 +1,104 @@
 
-import { useState } from "react";
-
+import { useRef, useState } from "react";
 import {
   Sparkles,
   Database,
   Code2,
-  History,
-  Settings,
-  Play,
   Copy,
-  Terminal,
-  LayoutDashboard,
-  Bot,
-  ArrowLeft,
+  Upload,
+  FileSpreadsheet,
+  CheckCircle,
+  XCircle,
+  Loader2,
+  ArrowRight,
+  Table2,
+  BarChart3,
+  Lightbulb,
 } from "lucide-react";
 
-import {
-  generateSQL,
-  executeSQL,
-} from "../services/api";
-
+import { generateSQL, uploadDataset } from "../services/api";
+import ChartDisplay from "../components/ChartDisplay";
 import "../App.css";
 
 function Dashboard() {
-  // Navigation
-  const [activePage, setActivePage] = useState("Generate SQL");
+  const fileInputRef = useRef(null);
 
-  // SQL Generator states
+  const [datasetInfo, setDatasetInfo] = useState(null);
+  const [uploading, setUploading] = useState(false);
+  const [uploadError, setUploadError] = useState("");
+
   const [question, setQuestion] = useState("");
-  const [sql, setSql] = useState(
-    "SELECT * FROM query_history;"
-  );
-
+  const [sql, setSql] = useState("");
+  const [explanation, setExplanation] = useState("");
   const [loading, setLoading] = useState(false);
-  const [executing, setExecuting] = useState(false);
-
   const [error, setError] = useState("");
-  const [executionError, setExecutionError] = useState("");
 
+  const [validation, setValidation] = useState(null);
   const [queryResults, setQueryResults] = useState(null);
 
-  // Sidebar menu
-  const menuItems = [
-    { name: "Generate SQL", icon: Sparkles },
-    { name: "SQL Explainer", icon: Code2 },
-    { name: "SQL Debugger", icon: Terminal },
-    { name: "Query History", icon: History },
-    { name: "Database", icon: Database },
-  ];
+  // ==============================
+  // DATASET UPLOAD
+  // ==============================
 
-  // Generate SQL
+  const handleUpload = async (event) => {
+    const file = event.target.files?.[0];
+
+    if (!file) return;
+
+    try {
+      setUploading(true);
+      setUploadError("");
+      setError("");
+      setDatasetInfo(null);
+      setQueryResults(null);
+      setSql("");
+      setExplanation("");
+      setValidation(null);
+
+      const data = await uploadDataset(file);
+
+      console.log("UPLOAD API RESPONSE:", data);
+
+      if (!data?.success) {
+        throw new Error(data?.message || "Dataset upload failed.");
+      }
+
+      // Read dataset information from the API response
+      const info = data.dataset;
+
+      if (!info) {
+        throw new Error(
+          "Dataset information not found in API response."
+        );
+      }
+
+      setDatasetInfo({
+        ...info,
+        filename: info.filename || file.name,
+      });
+
+    } catch (err) {
+      setUploadError(
+        err.response?.data?.detail ||
+          err.message ||
+          "Unable to upload dataset."
+      );
+    } finally {
+      setUploading(false);
+      event.target.value = "";
+    }
+  };
+
+  // ==============================
+  // GENERATE SQL
+  // ==============================
+
   const handleGenerate = async () => {
+    if (!datasetInfo) {
+      setError("Please upload a dataset first.");
+      return;
+    }
+
     if (!question.trim()) {
       setError("Please enter your question.");
       return;
@@ -59,63 +107,62 @@ function Dashboard() {
     try {
       setLoading(true);
       setError("");
+      setSql("");
+      setExplanation("");
+      setValidation(null);
+      setQueryResults(null);
 
-      const data = await generateSQL(question);
+      const data = await generateSQL(question.trim());
 
-      if (data.success && data.sql_query) {
-        setSql(data.sql_query);
-        setQueryResults(null);
-        setExecutionError("");
+      if (!data?.success) {
+        setError(data?.message || "SQL generation failed.");
+        return;
+      }
+
+      if (!data.relevant) {
+        setError(
+          data.message ||
+            "Your question cannot be answered using this dataset."
+        );
+        return;
+      }
+
+      if (!data.sql_query) {
+        setError(data.message || "Unable to generate SQL.");
+        return;
+      }
+
+      setSql(data.sql_query);
+      setExplanation(data.explanation || "");
+      setValidation(data.validation || null);
+
+      if (data.execution?.success) {
+        setQueryResults(data.execution);
       } else {
         setError(
-          data.response ||
-          data.message ||
-          "SQL generation failed. Please try again."
+          data.execution?.message ||
+            "SQL was generated, but execution did not succeed."
         );
       }
+
     } catch (err) {
       setError(
         err.response?.data?.detail ||
-        "Failed to generate SQL. Please check your backend."
+          err.message ||
+          "Unable to generate SQL. Please check your backend."
       );
     } finally {
       setLoading(false);
     }
   };
 
-  // Execute SQL
-  const handleExecute = async () => {
-    if (!sql.trim()) {
-      setExecutionError("Please enter an SQL query.");
-      return;
-    }
+  // ==============================
+  // COPY SQL
+  // ==============================
 
-    try {
-      setExecuting(true);
-      setExecutionError("");
-      setQueryResults(null);
-
-      const data = await executeSQL(sql);
-
-      if (data.success) {
-        setQueryResults(data);
-      } else {
-        setExecutionError(
-          data.message || data.response || "Query execution failed."
-        );
-      }
-    } catch (err) {
-      setExecutionError(
-        err.response?.data?.detail ||
-        "Failed to execute SQL. Please check your backend."
-      );
-    } finally {
-      setExecuting(false);
-    }
-  };
-
-  // Copy SQL
   const copySQL = async () => {
+    if (!sql) return;
+
     try {
       await navigator.clipboard.writeText(sql);
     } catch {
@@ -123,479 +170,525 @@ function Dashboard() {
     }
   };
 
-  // Change page
-  const handleNavigation = (page) => {
-    setActivePage(page);
-    setError("");
-    setExecutionError("");
-  };
+  // ==============================
+  // MISSING VALUES
+  // ==============================
 
-  // Page descriptions
-  const pageDescriptions = {
-    "SQL Explainer":
-      "Understand SQL queries with AI-powered explanations.",
+  const missingValues = datasetInfo?.missing_values
+    ? Object.values(datasetInfo.missing_values).reduce(
+        (sum, value) => sum + Number(value || 0),
+        0
+      )
+    : 0;
 
-    "SQL Debugger":
-      "Find SQL errors and understand how to fix them.",
+  // ==============================
+  // HEADER
+  // ==============================
 
-    "Query History":
-      "View your previously generated and executed SQL queries.",
-
-    Database:
-      "Explore your connected database and available tables.",
-
-    Settings:
-      "Manage your QueryAI application settings.",
-  };
-
-  // Sidebar
-  const renderSidebar = () => (
-    <aside className="sidebar">
-
-      {/* Brand */}
-      <div className="brand">
-        <div className="brand-icon">
-          <Database size={23} />
-        </div>
-
-        <div>
-          <h2>QueryAI</h2>
-          <span>SQL ASSISTANT</span>
-        </div>
-      </div>
-
-      <p className="menu-label">MENU</p>
-
-      {/* Navigation */}
-      <nav className="sidebar-menu">
-        {menuItems.map((item) => {
-          const Icon = item.icon;
-
-          return (
-            <button
-              key={item.name}
-              onClick={() => handleNavigation(item.name)}
-              className={
-                activePage === item.name
-                  ? "menu-item active"
-                  : "menu-item"
-              }
-            >
-              <Icon size={19} />
-              {item.name}
-            </button>
-          );
-        })}
-      </nav>
-
-      {/* Settings */}
-      <div className="sidebar-bottom">
-        <button
-          onClick={() => handleNavigation("Settings")}
-          className={
-            activePage === "Settings"
-              ? "menu-item active"
-              : "menu-item"
-          }
-        >
-          <Settings size={19} />
-          Settings
-        </button>
-      </div>
-
-    </aside>
-  );
-
-  // Header
   const renderHeader = () => (
     <header className="topbar">
-
       <div>
-        <span className="breadcrumb">
-          Workspace /
-        </span>
-
-        <strong>{activePage}</strong>
+        <span className="breadcrumb">Workspace / </span>
+        <strong>Ask Your Data</strong>
       </div>
 
       <div className="online-status">
-        <span></span>
+        <span />
         API Ready
       </div>
-
     </header>
   );
 
-  // Welcome section
-  const renderWelcome = () => (
-    <div className="welcome-section">
-      <div>
+  // ==============================
+  // WELCOME SECTION
+  // ==============================
 
+  const renderWelcome = () => (
+    <section className="welcome-section">
+      <div>
         <div className="welcome-tag">
           <Sparkles size={15} />
-          AI SQL ASSISTANT
+          AI DATA ANALYSIS ASSISTANT
         </div>
 
         <h1>
-          Welcome to <span>QueryAI</span>
+          Explore your data with <span>QueryAI</span>
         </h1>
 
         <p>
-          Convert natural language into SQL queries
-          using artificial intelligence.
+          Upload a dataset, ask a question in plain English, and get a validated
+          SQL query with real results and visualizations.
         </p>
-
       </div>
-    </div>
+    </section>
   );
 
-  // SQL Generator page
-  const renderSQLGenerator = () => (
-    <>
-      {renderWelcome()}
+  // ==============================
+  // DATASET UPLOAD SECTION
+  // ==============================
 
-      {/* SQL Generator */}
-      <div className="generator-card">
-
-        <div className="section-heading">
-
-          <div>
-            <div className="heading-icon">
-              <Sparkles size={20} />
-            </div>
-
-            <div>
-              <h2>Generate SQL</h2>
-              <p>
-                Enter your question in simple English.
-              </p>
-            </div>
+  const renderDatasetUpload = () => (
+    <section className="generator-card">
+      <div className="section-heading">
+        <div>
+          <div className="heading-icon">
+            <Upload size={20} />
           </div>
 
+          <div>
+            <h2>Dataset</h2>
+            <p>Upload a CSV or Excel file to begin your analysis.</p>
+          </div>
+        </div>
+
+        {datasetInfo && (
           <span className="model-badge">
-            <span></span>
-            Gemini AI
+            <span />
+            Dataset ready
           </span>
-
-        </div>
-
-        <label className="input-label">
-          YOUR QUESTION
-        </label>
-
-        <textarea
-          value={question}
-          onChange={(e) => {
-            setQuestion(e.target.value);
-            setError("");
-          }}
-          placeholder="Example: Show all records from query_history..."
-          rows={4}
-        />
-
-        {error && (
-          <p className="error-message">
-            {error}
-          </p>
         )}
-
-        <div className="generator-footer">
-
-          <span>
-            Natural Language to SQL
-          </span>
-
-          <button
-            className="generate-button"
-            onClick={handleGenerate}
-            disabled={loading}
-          >
-            <Sparkles size={17} />
-
-            {loading ? "Generating..." : "Generate SQL"}
-          </button>
-
-        </div>
-
       </div>
 
-      {/* SQL Editor */}
-      <div className="output-card">
+      <input
+        ref={fileInputRef}
+        type="file"
+        accept=".csv,.xlsx,.xls"
+        onChange={handleUpload}
+        style={{ display: "none" }}
+      />
 
-        <div className="output-heading">
-
-          <div>
-            <h2>
-              <Code2 size={19} />
-              SQL Query Editor
-            </h2>
-
-            <p>
-              Review and edit your generated SQL.
-            </p>
-          </div>
-
-          <button
-            className="copy-button"
-            onClick={copySQL}
-          >
-            <Copy size={15} />
-            Copy
-          </button>
-
+      <div className="upload-area">
+        <div className="upload-icon">
+          <FileSpreadsheet size={26} />
         </div>
 
-        <div className="code-editor">
+        <div className="upload-copy">
+          <strong>
+            {datasetInfo?.filename || "Upload your dataset"}
+          </strong>
 
-          <div className="editor-top">
+          <p>Supported formats: CSV, XLSX and XLS</p>
+        </div>
 
-            <div className="window-dots">
-              <i></i>
-              <i></i>
-              <i></i>
+        <button
+          className="generate-button"
+          type="button"
+          onClick={() => fileInputRef.current?.click()}
+          disabled={uploading}
+        >
+          {uploading ? (
+            <Loader2 size={17} />
+          ) : (
+            <Upload size={17} />
+          )}
+
+          {uploading
+            ? "Uploading..."
+            : datasetInfo
+              ? "Replace Dataset"
+              : "Choose File"}
+        </button>
+      </div>
+
+      {uploadError && (
+        <p className="error-message">{uploadError}</p>
+      )}
+
+      {datasetInfo && (
+        <div className="dataset-details">
+          <div className="dataset-success">
+            <CheckCircle size={18} />
+            <span>Dataset uploaded successfully</span>
+          </div>
+
+          {/* DATASET STATISTICS */}
+
+          <div className="stats-grid">
+            <div className="stat-card">
+              <span>Total Rows</span>
+              <h3>{datasetInfo.total_rows ?? 0}</h3>
             </div>
 
-            <span>query.sql</span>
+            <div className="stat-card">
+              <span>Total Columns</span>
+              <h3>
+                {datasetInfo.total_columns ??
+                  datasetInfo.columns?.length ??
+                  0}
+              </h3>
+            </div>
 
-            <span className="mysql-label">
-              MYSQL
-            </span>
-
+            <div className="stat-card">
+              <span>Missing Values</span>
+              <h3>{missingValues}</h3>
+            </div>
           </div>
 
-          <textarea
-            className="sql-code"
-            value={sql}
-            onChange={(e) => {
-              setSql(e.target.value);
-              setExecutionError("");
-            }}
-            spellCheck="false"
-          />
+          {/* AVAILABLE COLUMNS */}
 
-        </div>
+          {datasetInfo.columns?.length > 0 && (
+            <div className="dataset-columns">
+              <strong>Available Columns</strong>
 
-        {executionError && (
-          <p className="error-message">
-            {executionError}
-          </p>
-        )}
+              <div className="column-list">
+                {datasetInfo.columns.map((column) => (
+                  <span key={column} className="model-badge">
+                    {column}
+                  </span>
+                ))}
+              </div>
+            </div>
+          )}
 
-        <div className="execute-footer">
+          {/* DATASET PREVIEW */}
 
-          <span>
-            {executing
-              ? "Executing query..."
-              : "Ready to execute"}
-          </span>
+          {datasetInfo.preview?.length > 0 && (
+            <div className="results-table-wrapper dataset-preview">
+              <div className="table-title">
+                Dataset Preview
+              </div>
 
-          <button
-            className="execute-button"
-            onClick={handleExecute}
-            disabled={executing}
-          >
-            <Play size={16} />
+              <table className="results-table">
+                <thead>
+                  <tr>
+                    {Object.keys(datasetInfo.preview[0]).map(
+                      (column) => (
+                        <th key={column}>{column}</th>
+                      )
+                    )}
+                  </tr>
+                </thead>
 
-            {executing ? "Executing..." : "Execute Query"}
-          </button>
-
-        </div>
-
-      </div>
-
-      {/* Query Results */}
-      <div className="history-card">
-
-        <div className="history-heading">
-          <div>
-            <h2>
-              <Database size={19} />
-              Query Results
-            </h2>
-
-            <p>
-              MySQL query execution results.
-            </p>
-          </div>
-        </div>
-
-        {queryResults ? (
-          <>
-            <p className="result-count">
-              Total Rows: {queryResults.total_rows}
-            </p>
-
-            {queryResults.columns?.length > 0 ? (
-              <div className="results-table-wrapper">
-
-                <table className="results-table">
-
-                  <thead>
-                    <tr>
-                      {queryResults.columns.map((column) => (
-                        <th key={column}>
-                          {column}
-                        </th>
-                      ))}
-                    </tr>
-                  </thead>
-
-                  <tbody>
-                    {queryResults.rows.map((row, index) => (
+                <tbody>
+                  {datasetInfo.preview.slice(0, 5).map(
+                    (row, index) => (
                       <tr key={index}>
-                        {queryResults.columns.map((column) => (
-                          <td key={column}>
-                            {row[column] === null
-                              ? "NULL"
-                              : String(row[column])}
-                          </td>
-                        ))}
+                        {Object.keys(datasetInfo.preview[0]).map(
+                          (column) => (
+                            <td key={column}>
+                              {row[column] == null
+                                ? "NULL"
+                                : String(row[column])}
+                            </td>
+                          )
+                        )}
                       </tr>
-                    ))}
-                  </tbody>
-
-                </table>
-
-              </div>
-            ) : (
-              <div className="empty-state">
-                <Database size={30} />
-                <p>Query executed. No rows returned.</p>
-              </div>
-            )}
-          </>
-        ) : (
-          <div className="empty-state">
-            <Database size={30} />
-            <p>No results available yet.</p>
-          </div>
-        )}
-
-      </div>
-
-      {/* Recent Queries */}
-      <div className="history-card">
-
-        <div className="history-heading">
-          <div>
-            <h2>
-              <History size={19} />
-              Recent Queries
-            </h2>
-
-            <p>
-              Your previously generated SQL queries.
-            </p>
-          </div>
+                    )
+                  )}
+                </tbody>
+              </table>
+            </div>
+          )}
         </div>
-
-        <div className="history-row">
-
-          <div className="history-icon">
-            <Code2 size={18} />
-          </div>
-
-          <div className="history-details">
-            <strong>
-              Show all records from query_history
-            </strong>
-
-            <small>
-              SELECT * FROM query_history;
-            </small>
-          </div>
-
-        </div>
-
-      </div>
-    </>
+      )}
+    </section>
   );
 
-  // Other pages
-  const renderOtherPage = () => {
-    const icons = {
-      "SQL Explainer": Code2,
-      "SQL Debugger": Terminal,
-      "Query History": History,
-      Database: Database,
-      Settings: Settings,
-    };
+  // ==============================
+  // ASK YOUR DATA
+  // ==============================
 
-    const Icon = icons[activePage] || LayoutDashboard;
+  const renderQuestionPanel = () => (
+    <section className="generator-card">
+      <div className="section-heading">
+        <div>
+          <div className="heading-icon">
+            <Sparkles size={20} />
+          </div>
 
-    return (
-      <div className="generator-card">
-
-        <div className="section-heading">
           <div>
-            <div className="heading-icon">
-              <Icon size={20} />
-            </div>
-
-            <div>
-              <h2>{activePage}</h2>
-              <p>
-                {pageDescriptions[activePage]}
-              </p>
-            </div>
+            <h2>Ask Your Data</h2>
+            <p>
+              Describe the analysis you need using everyday language.
+            </p>
           </div>
         </div>
 
-        <div className="empty-state">
-          <Icon size={35} />
+        <span className="model-badge">
+          <span />
+          Gemini AI
+        </span>
+      </div>
 
-          <h3>{activePage}</h3>
+      <label className="input-label" htmlFor="data-question">
+        YOUR QUESTION
+      </label>
+
+      <textarea
+        id="data-question"
+        value={question}
+        onChange={(event) => {
+          setQuestion(event.target.value);
+          setError("");
+        }}
+        placeholder="Example: What is the average exam_marks?"
+        rows={4}
+      />
+
+      {error && (
+        <p className="error-message">{error}</p>
+      )}
+
+      <div className="generator-footer">
+        <span>Natural language to SQL</span>
+
+        <button
+          className="generate-button"
+          type="button"
+          onClick={handleGenerate}
+          disabled={loading || !datasetInfo}
+        >
+          {loading ? (
+            <Loader2 size={17} />
+          ) : (
+            <Sparkles size={17} />
+          )}
+
+          {loading ? "Processing..." : "Generate & Execute"}
+
+          {!loading && <ArrowRight size={16} />}
+        </button>
+      </div>
+
+      {!datasetInfo && (
+        <p className="helper-message">
+          Upload a dataset above to enable SQL generation.
+        </p>
+      )}
+    </section>
+  );
+
+  // ==============================
+  // GENERATED SQL RESULT
+  // ==============================
+
+  const renderSQLResult = () => (
+    <section className="output-card">
+      <div className="output-heading">
+        <div>
+          <h2>
+            <Code2 size={19} />
+            Generated SQL
+          </h2>
 
           <p>
-            This section is not connected yet.
-            Its functionality will be integrated next.
+            Generated by Gemini and checked by your SQL validator.
           </p>
-
-          <button
-            className="generate-button"
-            onClick={() => handleNavigation("Generate SQL")}
-          >
-            <ArrowLeft size={16} />
-            Back to SQL Generator
-          </button>
         </div>
 
+        <button
+          className="copy-button"
+          type="button"
+          onClick={copySQL}
+          disabled={!sql}
+        >
+          <Copy size={15} />
+          Copy SQL
+        </button>
       </div>
-    );
-  };
+
+      <div className="code-editor">
+        <div className="editor-top">
+          <div className="window-dots">
+            <i />
+            <i />
+            <i />
+          </div>
+
+          <span>query.sql</span>
+          <span className="mysql-label">SQLITE</span>
+        </div>
+
+        <textarea
+          className="sql-code"
+          value={sql}
+          readOnly
+          placeholder="Your generated SQL query will appear here..."
+          spellCheck="false"
+        />
+      </div>
+
+      {validation && (
+        <div className="validation-message">
+          {validation.valid ? (
+            <p className="success-message">
+              <CheckCircle size={16} />
+              {validation.message}
+            </p>
+          ) : (
+            <p className="error-message">
+              <XCircle size={16} />
+              {validation.message}
+            </p>
+          )}
+        </div>
+      )}
+
+      {explanation && (
+        <div className="sql-explanation">
+          <strong>SQL Explanation</strong>
+          <p>{explanation}</p>
+        </div>
+      )}
+    </section>
+  );
+
+  // ==============================
+  // QUERY RESULTS & VISUALIZATION
+  // ==============================
+
+  const renderResults = () => (
+    <section className="history-card">
+      <div className="history-heading">
+        <div>
+          <h2>
+            <Table2 size={19} />
+            Query Results
+          </h2>
+
+          <p>Actual output returned by SQLite.</p>
+        </div>
+
+        {queryResults && (
+          <span className="result-count">
+            {queryResults.row_count ??
+              queryResults.rows?.length ??
+              0}{" "}
+            rows
+          </span>
+        )}
+      </div>
+
+      {queryResults ? (
+        <>
+          {queryResults.truncated && (
+            <p className="helper-message">
+              Showing the first 1000 rows.
+            </p>
+          )}
+
+          {queryResults.columns?.length > 0 &&
+          queryResults.rows?.length > 0 ? (
+            <div className="results-table-wrapper query-results-scroll">
+              <table className="results-table">
+                <thead>
+                  <tr>
+                    {queryResults.columns.map((column) => (
+                      <th key={column}>{column}</th>
+                    ))}
+                  </tr>
+                </thead>
+
+                <tbody>
+                  {queryResults.rows.map((row, index) => (
+                    <tr key={index}>
+                      {queryResults.columns.map((column) => (
+                        <td key={column}>
+                          {row[column] == null
+                            ? "NULL"
+                            : String(row[column])}
+                        </td>
+                      ))}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          ) : (
+            <div className="empty-state">
+              <Database size={30} />
+              <p>
+                Query executed, but no rows were returned.
+              </p>
+            </div>
+          )}
+
+          {queryResults.rows?.length > 0 &&
+            queryResults.columns?.length > 0 && (
+              <div className="visualization-section">
+                <div className="subsection-heading">
+                  <BarChart3 size={18} />
+                  <h3>Visualization</h3>
+                </div>
+
+                <ChartDisplay
+                  columns={queryResults.columns}
+                  rows={queryResults.rows}
+                />
+              </div>
+            )}
+        </>
+      ) : (
+        <div className="empty-state">
+          <Database size={30} />
+          <p>
+            Your SQL results will appear here after execution.
+          </p>
+        </div>
+      )}
+    </section>
+  );
+
+  // ==============================
+  // MAIN DASHBOARD
+  // ==============================
 
   return (
-    <div className="app-layout">
-
-      {renderSidebar()}
-
-      <main className="main-content">
-
+    <div className="app-layout no-sidebar">
+      <main className="main-content no-sidebar-content">
         {renderHeader()}
 
         <section className="dashboard-content">
+          {renderWelcome()}
 
-          {activePage === "Generate SQL"
-            ? renderSQLGenerator()
-            : renderOtherPage()}
+          {renderDatasetUpload()}
 
-          {/* Footer */}
+          {renderQuestionPanel()}
+
+          {(sql || validation || explanation) &&
+            renderSQLResult()}
+
+          {renderResults()}
+
+          {/* AI INSIGHTS - PHASE 3 */}
+
+          {/* <section className="generator-card insights-preview">
+            <div className="section-heading">
+              <div>
+                <div className="heading-icon">
+                  <Lightbulb size={20} />
+                </div>
+
+                <div>
+                  <h2>AI Insights</h2>
+                  <p>
+                    Business insights based on your query results.
+                  </p>
+                </div>
+              </div>
+
+              <span className="coming-soon-badge">
+                PHASE 3
+              </span>
+            </div>
+
+            <div className="empty-state">
+              <Sparkles size={27} />
+              <p>
+                AI-powered summaries and recommendations are coming next.
+              </p>
+            </div>
+          </section> */}
+
+          {/* FOOTER */}
+
           <footer className="footer">
-
-            <span>
-              QueryAI © 2026
-            </span>
-
-            <span>
-              React · FastAPI · Gemini · MySQL
-            </span>
-
+            <span>QueryAI © 2026</span>
+            <span>Devloped By Gaurav</span>
+            <span>React · FastAPI · Gemini · SQLite</span>
           </footer>
-
         </section>
-
       </main>
-
     </div>
   );
 }

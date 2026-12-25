@@ -1,12 +1,87 @@
 
 import os
 import json
+import logging
 
 from dotenv import load_dotenv
 from google import genai
 from google.genai import types
+from google.genai.errors import APIError
 
 load_dotenv()
+
+logger = logging.getLogger(__name__)
+
+
+def generate_gemini_response(client, prompt):
+
+    primary_model = os.getenv(
+        "GEMINI_MODEL",
+        "gemini-3.5-flash-lite"
+    ).strip()
+
+    fallback_model = os.getenv(
+        "GEMINI_FALLBACK_MODEL",
+        "gemini-3.8-flash"
+    ).strip()
+
+    config = types.GenerateContentConfig(
+        response_mime_type="application/json",
+        temperature=0
+    )
+
+    # Function to call a selected model
+    def call_model(model):
+
+        response = client.models.generate_content(
+            model=model,
+            contents=prompt,
+            config=config
+        )
+
+        if not response.text:
+            raise ValueError(
+                "Gemini returned an empty response."
+            )
+
+        return response.text
+
+    # Step 1: Try primary Gemini model
+    try:
+
+        return call_model(primary_model)
+
+    except APIError as exc:
+
+        # Only use fallback for temporary server errors
+        if exc.code != 503:
+            logger.exception(
+                "Primary Gemini SQL generation failed."
+            )
+            raise
+
+        if not fallback_model or fallback_model == primary_model:
+            raise
+
+        logger.warning(
+            "Primary Gemini model %s returned 503. "
+            "Trying fallback model %s.",
+            primary_model,
+            fallback_model
+        )
+
+    # Step 2: Try fallback Gemini model
+    try:
+
+        return call_model(fallback_model)
+
+    except Exception:
+
+        logger.exception(
+            "Primary and fallback Gemini SQL generation failed."
+        )
+
+        raise
 
 
 def generate_sql_query(question, dataset_info):
@@ -14,9 +89,13 @@ def generate_sql_query(question, dataset_info):
     api_key = os.getenv("GEMINI_API_KEY")
 
     if not api_key:
-        raise ValueError("GEMINI_API_KEY is missing.")
+        raise ValueError(
+            "GEMINI_API_KEY is missing."
+        )
 
-    client = genai.Client(api_key=api_key)
+    client = genai.Client(
+        api_key=api_key
+    )
 
     schema = {
         "columns": dataset_info["columns"],
@@ -55,34 +134,38 @@ Return ONLY valid JSON:
 }}
 """
 
-    response = client.models.generate_content(
-        model=os.getenv(
-            "GEMINI_MODEL",
-            "gemini-3.5-flash-lite"
-        ),
-        contents=prompt,
-        config=types.GenerateContentConfig(
-            response_mime_type="application/json",
-            temperature=0
-        )
+    response_text = generate_gemini_response(
+        client,
+        prompt
     )
 
-    if not response.text:
-        raise ValueError("Gemini returned an empty response.")
-
     try:
-        result = json.loads(response.text)
+
+        result = json.loads(response_text)
+
     except json.JSONDecodeError:
-        raise ValueError("Gemini returned invalid JSON.")
+
+        raise ValueError(
+            "Gemini returned invalid SQL JSON."
+        )
+
+    if not isinstance(result, dict):
+        raise ValueError(
+            "Gemini returned an invalid SQL response."
+        )
 
     sql_query = result.get("sql_query")
     explanation = result.get("explanation")
 
     if not isinstance(sql_query, str):
-        raise ValueError("Invalid SQL query response.")
+        raise ValueError(
+            "Invalid SQL query response."
+        )
 
     if not isinstance(explanation, str):
-        raise ValueError("Invalid SQL explanation response.")
+        raise ValueError(
+            "Invalid SQL explanation response."
+        )
 
     return {
         "sql_query": sql_query.strip(),

@@ -1,13 +1,87 @@
 
 import os
 import json
+import logging
 
 from dotenv import load_dotenv
 from google import genai
 from google.genai import types
-
+from google.genai.errors import APIError
 
 load_dotenv()
+
+logger = logging.getLogger(__name__)
+
+
+def generate_gemini_response(client, prompt):
+
+    primary_model = os.getenv(
+        "GEMINI_MODEL",
+        "gemini-3.5-flash-lite"
+    ).strip()
+
+    fallback_model = os.getenv(
+        "GEMINI_FALLBACK_MODEL",
+        "gemini-3.8-flash"
+    ).strip()
+
+    config = types.GenerateContentConfig(
+        response_mime_type="application/json",
+        temperature=0
+    )
+
+    # Function to call a selected model
+    def call_model(model):
+
+        response = client.models.generate_content(
+            model=model,
+            contents=prompt,
+            config=config
+        )
+
+        if not response.text:
+            raise ValueError(
+                "Gemini returned an empty response."
+            )
+
+        return response.text
+
+    # Step 1: Try primary Gemini model
+    try:
+
+        return call_model(primary_model)
+
+    except APIError as exc:
+
+        # Only use fallback for temporary server errors
+        if exc.code != 503:
+            logger.exception(
+                "Primary Gemini relevance request failed."
+            )
+            raise
+
+        if not fallback_model or fallback_model == primary_model:
+            raise
+
+        logger.warning(
+            "Primary Gemini model %s returned 503. "
+            "Trying fallback model %s.",
+            primary_model,
+            fallback_model
+        )
+
+    # Step 2: Try fallback Gemini model
+    try:
+
+        return call_model(fallback_model)
+
+    except Exception:
+
+        logger.exception(
+            "Primary and fallback Gemini relevance requests failed."
+        )
+
+        raise
 
 
 def check_question_relevance(question, dataset_info):
@@ -16,10 +90,12 @@ def check_question_relevance(question, dataset_info):
 
     if not api_key:
         raise ValueError(
-            "GEMINI_API_KEY is missing from the .env file."
+            "GEMINI_API_KEY is missing."
         )
 
-    client = genai.Client(api_key=api_key)
+    client = genai.Client(
+        api_key=api_key
+    )
 
     schema = {
         "columns": dataset_info["columns"],
@@ -27,9 +103,9 @@ def check_question_relevance(question, dataset_info):
     }
 
     prompt = f"""
-You are the dataset relevance checker for QueryAI.
+You are an expert data analyst.
 
-Your job is to determine whether a user's question
+Your task is to check whether the user's question
 can be answered using the uploaded dataset.
 
 DATASET SCHEMA:
@@ -39,69 +115,64 @@ USER QUESTION:
 {question}
 
 RULES:
-1. Check whether the question relates to the dataset.
-2. Check whether all required columns are available.
-3. Check whether the requested calculation is possible.
-4. Never invent columns or information.
-5. If the question is unrelated, relevant must be false.
-6. If required columns are missing, relevant must be false.
-7. If the question is ambiguous, relevant must be false
-   and ask the user to clarify.
-8. Do not generate SQL.
-9. Do not invent dataset values.
+1. Check whether the question is related to the dataset.
+2. Check whether the required columns exist.
+3. Do not invent columns.
+4. If the required information is unavailable,
+   mark the question as irrelevant.
+5. If the question can be answered, mark it relevant.
+6. Return only valid JSON.
 
-Return only JSON using exactly this structure:
+Return this JSON structure:
 
 {{
     "relevant": true,
-    "message": "The question matches the dataset.",
+    "message": "The question can be answered using the dataset.",
     "missing_columns": []
 }}
-
-For an unrelated or unsupported question, return relevant=false
-and explain the reason in message.
-
-For an ambiguous question, return relevant=false
-and ask for clarification in message.
 """
 
-    response = client.models.generate_content(
-        model=os.getenv(
-            "GEMINI_MODEL",
-            "gemini-3.5-flash-lite"
-        ),
-        contents=prompt,
-        config=types.GenerateContentConfig(
-            response_mime_type="application/json",
-            temperature=0
-        )
+    response_text = generate_gemini_response(
+        client,
+        prompt
     )
 
-    if not response.text:
-        raise ValueError(
-            "Gemini returned an empty response."
-        )
-
     try:
-        result = json.loads(response.text)
+
+        result = json.loads(response_text)
+
     except json.JSONDecodeError:
+
         raise ValueError(
-            "Gemini returned an invalid JSON response."
+            "Gemini returned invalid relevance JSON."
         )
 
-    if not isinstance(result.get("relevant"), bool):
+    if not isinstance(result, dict):
         raise ValueError(
-            "Invalid relevance response from Gemini."
+            "Gemini returned an invalid relevance response."
         )
 
-    if not isinstance(result.get("message"), str):
+    relevant = result.get("relevant")
+    message = result.get("message")
+    missing_columns = result.get("missing_columns")
+
+    if not isinstance(relevant, bool):
         raise ValueError(
-            "Invalid message in Gemini response."
+            "Invalid relevance response."
         )
 
-    if not isinstance(result.get("missing_columns"), list):
+    if not isinstance(message, str):
         raise ValueError(
-            "Invalid missing_columns in Gemini response."
+            "Invalid relevance message."
         )
 
-    return result
+    if not isinstance(missing_columns, list):
+        raise ValueError(
+            "Invalid missing columns response."
+        )
+
+    return {
+        "relevant": relevant,
+        "message": message,
+        "missing_columns": missing_columns
+    }
